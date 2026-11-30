@@ -13,7 +13,7 @@ const ROMAN = ['I','II','III','IV','V','VI','VII','VIII','IX','X','XI','XII'];
 const SKY0 = ['#F2D6DA','#D6E3EC','#C9A9C6','#FFFFFF'];
 const sky = s => `radial-gradient(ellipse at 30% 26%,#FFF7F0 0 12%,transparent 32%),radial-gradient(ellipse at 70% 44%,${s[3]} 0 14%,transparent 36%),radial-gradient(ellipse at 20% 106%,${s[2]} 0 32%,transparent 33%),radial-gradient(ellipse at 86% 106%,${s[2]} 0 26%,transparent 27%),linear-gradient(180deg,${s[0]},${s[1]})`;
 function plate(q, k, s, shape, w, ratio, cap, num){
-  return `<figure class="plate" style="width:${w}"><div class="frame ${shape}" style="width:100%;aspect-ratio:${ratio};position:relative" data-q="${esc(q)}" data-k="${k}"><div class="paint" style="background:${sky(s)}"></div><img alt="" loading="lazy">${num ? `<span class="num">${esc(num)}</span>` : ''}</div>${cap === false ? '' : `<figcaption>${esc(cap || q)}</figcaption>`}</figure>`;
+  return `<figure class="plate" style="width:${w}"><div class="frame ${shape}" style="width:100%;aspect-ratio:${ratio};position:relative" data-q="${esc(q)}" data-k="${k}"><div class="paint" style="background:${sky(s)}"></div><img alt="" decoding="async" referrerpolicy="no-referrer">${num ? `<span class="num">${esc(num)}</span>` : ''}</div>${cap === false ? '' : `<figcaption>${esc(cap || q)}</figcaption>`}</figure>`;
 }
 const key = (n, t) => n + '-' + t;
 const ready = n => !!W[n - 1];
@@ -295,22 +295,48 @@ function route(){
 window.addEventListener('hashchange', route);
 
 /* ---------------- Met open-access plates ---------------- */
-const metCache = store.get('met', {}); let metQueue = Promise.resolve(), metOff = false;
+// Lookups run a few at a time; one failed request only affects its own frame,
+// misses are retried on a later visit, and found paintings are remembered.
+const metCache = store.get('met3', {}); let metActive = 0, metFails = 0; const metWait = [];
+const API = 'https://collectionapi.metmuseum.org/public/collection/';
+async function getJSON(u, tries = 3){
+  for (let i = 0; i < tries; i++){
+    try { const r = await fetch(u); if (r.ok) return await r.json(); if (r.status === 404) return null; } catch(e){}
+    await new Promise(res => setTimeout(res, 600 * (i + 1)));
+  }
+  throw new Error('unreachable');
+}
 async function metLookup(q, k){
-  const ck = q + '|' + k; if (ck in metCache) return metCache[ck];
-  const s = await fetch('https://collectionapi.metmuseum.org/public/collection/v1.1/search?hasImages=true&q=' + encodeURIComponent(q));
-  if (!s.ok) throw new Error('search');
-  const ids = ((await s.json()).objectIDs || []).slice(0, 14); let found = 0, res = null;
-  for (const id of ids){ const o = await (await fetch('https://collectionapi.metmuseum.org/public/collection/v1/objects/' + id)).json(); if (o.isPublicDomain && o.primaryImageSmall){ if (found === +k){ res = {src:o.primaryImageSmall, title:o.title, artist:o.artistDisplayName, date:o.objectDate, url:o.objectURL}; break; } found++; } }
-  metCache[ck] = res; store.set('met', metCache); return res;
+  const ck = q + '|' + k; if (metCache[ck]) return metCache[ck];
+  const s = await getJSON(API + 'v1.1/search?hasImages=true&q=' + encodeURIComponent(q));
+  const ids = ((s && s.objectIDs) || []).slice(0, 24); let found = 0;
+  for (let i = 0; i < ids.length; i += 6){
+    const objs = await Promise.all(ids.slice(i, i + 6).map(id => getJSON(API + 'v1/objects/' + id, 2).catch(() => null)));
+    for (const o of objs){ if (o && o.isPublicDomain && o.primaryImageSmall){ if (found === +k){ const res = {src:o.primaryImageSmall, big:o.primaryImage, title:o.title, artist:o.artistDisplayName, date:o.objectDate, url:o.objectURL}; metCache[ck] = res; store.set('met3', metCache); return res; } found++; } }
+  }
+  return null;
+}
+function metRun(job){ return new Promise(done => { metWait.push(() => job().finally(() => { metActive--; done(); metNext(); })); metNext(); }); }
+function metNext(){ while (metActive < 4 && metWait.length){ metActive++; metWait.shift()(); } }
+function showPlate(fr, r){
+  const img = fr.querySelector('img'); if (!img) return;
+  img.onload = () => img.classList.add('on');
+  img.onerror = () => { if (r.big && img.dataset.alt !== '1'){ img.dataset.alt = '1'; img.src = r.big; } };
+  img.alt = [r.title, r.artist].filter(Boolean).join(', '); img.src = r.src;
+  if (img.complete && img.naturalWidth) img.classList.add('on');
+  const cap = fr.parentElement.querySelector('figcaption'); if (cap){ cap.textContent = ''; const a = document.createElement('a'); a.href = r.url; a.target = '_blank'; a.rel = 'noopener'; a.textContent = [r.artist, r.title, r.date].filter(Boolean).join(' · '); cap.append(a, document.createTextNode(' — The Met, public domain')); }
 }
 function loadPlates(){
-  if (metOff) return;
-  document.querySelectorAll('.frame[data-q]:not([data-done])').forEach(fr => { fr.dataset.done = '1'; metQueue = metQueue.then(async () => { if (metOff) return; try {
-    const r = await metLookup(fr.dataset.q, fr.dataset.k); if (!openWeb){ openWeb = true; if (/^#lesson-/.test(location.hash)) refresh(); } if (!r) return;
-    const img = fr.querySelector('img'); if (!img) return; img.onload = () => img.classList.add('on'); img.alt = [r.title, r.artist].filter(Boolean).join(', '); img.src = r.src;
-    const cap = fr.parentElement.querySelector('figcaption'); if (cap){ cap.textContent = ''; const a = document.createElement('a'); a.href = r.url; a.textContent = [r.artist, r.title, r.date].filter(Boolean).join(' · '); cap.append(a, document.createTextNode(' — The Met, public domain')); }
-  } catch(e){ metOff = true; } }); });
+  if (metFails > 12) return; // the museum is unreachable right now: keep the painted plates
+  document.querySelectorAll('.frame[data-q]:not([data-done])').forEach(fr => {
+    fr.dataset.done = '1';
+    const hit = metCache[fr.dataset.q + '|' + fr.dataset.k]; if (hit){ showPlate(fr, hit); return; }
+    metRun(async () => { if (!fr.isConnected || metFails > 12) return; try {
+      const r = await metLookup(fr.dataset.q, fr.dataset.k); metFails = 0;
+      if (!openWeb){ openWeb = true; if (/^#lesson-/.test(location.hash)) refresh(); }
+      if (r && fr.isConnected) showPlate(fr, r);
+    } catch(e){ metFails++; delete fr.dataset.done; } });
+  });
 }
 function refresh(){ const y = scrollY; route(); scrollTo(0, y); }
 
@@ -378,7 +404,7 @@ document.addEventListener('click', async e => {
   if (d.gradeLab){ const n = +d.gradeLab, L = W[n-1].data, res = document.querySelector(`[data-labres="${n}"]`); res.textContent = 'Grading…'; let ok = 0;
     for (let i = 0; i < L.labs.length; i++){ const id = 'sql:' + key(n,'data') + ':' + i, ta = document.getElementById(id), out = document.querySelector(`[data-out="${id}"]`); try { const [pass, msg] = await gradeTask(ta.value, L.labs[i].ref, L.labs[i].ordered); if (pass) ok++; out.innerHTML = `<p class="note" style="color:${pass ? 'var(--sage)' : 'var(--wine)'}">${pass ? '✓' : '✗'} ${esc(msg)}</p>`; } catch(err){ out.innerHTML = `<p class="note">${esc(err.message)}</p>`; } }
     const sc = pct(ok / L.labs.length), k = 'lab:' + key(n,'data'), pr = grades[k]; grades[k] = {best: Math.max(sc, pr ? pr.best : 0), last: sc, n: (pr ? pr.n : 0) + 1}; save(); res.textContent = `${ok} of ${L.labs.length} correct — ${sc}%`; return; }
-  if (b.id === 'bkCopy'){ const data = {}; try { for (let i = 0; i < localStorage.length; i++){ const k = localStorage.key(i); if (k.startsWith('atelier2:') && k !== 'atelier2:met') data[k] = localStorage.getItem(k); } } catch(err){} const code = 'ATELIER1:' + btoa(unescape(encodeURIComponent(JSON.stringify(data)))); const note = document.getElementById('bkNote'); try { await navigator.clipboard.writeText(code); note.textContent = 'Backup code copied. Paste it into the gradebook on your other device.'; } catch(err){ const ta = document.getElementById('bkIn'); ta.value = code; ta.select(); note.textContent = 'Copy the selected code above, then paste it on your other device.'; } return; }
+  if (b.id === 'bkCopy'){ const data = {}; try { for (let i = 0; i < localStorage.length; i++){ const k = localStorage.key(i); if (k.startsWith('atelier2:') && !k.startsWith('atelier2:met')) data[k] = localStorage.getItem(k); } } catch(err){} const code = 'ATELIER1:' + btoa(unescape(encodeURIComponent(JSON.stringify(data)))); const note = document.getElementById('bkNote'); try { await navigator.clipboard.writeText(code); note.textContent = 'Backup code copied. Paste it into the gradebook on your other device.'; } catch(err){ const ta = document.getElementById('bkIn'); ta.value = code; ta.select(); note.textContent = 'Copy the selected code above, then paste it on your other device.'; } return; }
   if (b.id === 'bkLoad'){ const note = document.getElementById('bkNote'), raw = document.getElementById('bkIn').value.trim(); let data; try { if (!raw.startsWith('ATELIER1:')) throw 0; data = JSON.parse(decodeURIComponent(escape(atob(raw.slice(9))))); } catch(err){ note.textContent = 'That doesn’t look like a valid backup code.'; return; } if (!b.dataset.armed){ b.dataset.armed = '1'; b.textContent = 'Press again to replace this device’s progress'; note.textContent = 'This will overwrite the grades and drafts on this device.'; return; } try { Object.entries(data).forEach(([k, v]) => { if (k.startsWith('atelier2:')) localStorage.setItem(k, v); }); } catch(err){ note.textContent = 'This device would not let the progress be saved.'; return; } grades = store.get('grades', {}); notes = store.get('notes', {}); pins = store.get('pins', {}); route(); return; }
   if (b.id === 'resetGrades'){ if (b.dataset.armed){ grades = {}; save(); route(); } else { b.dataset.armed = '1'; b.textContent = 'Press again to clear every grade'; document.getElementById('resetNote').textContent = 'This cannot be undone.'; } return; }
   if (b.id === 'fl-next'){ showFlash(+document.getElementById('flash').dataset.i + 1); return; }
